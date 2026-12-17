@@ -123,6 +123,33 @@ enum SnapshotRunner {
             directory: directory
         )
 
+        let audioFailedModel = makeModel(
+            cameraState: .running,
+            cameraName: "MacBook Pro Camera",
+            devices: devices,
+            audioStatus: .failed("Studio Cam could not start Logic Pro sound. This can happen when the Mac is busy or low on memory. Click Try again. If it still fails, quit Studio Cam and open it again."),
+            logicAppRunning: true,
+            audioLevel: 0.0,
+            recordingPhase: .idle,
+            recordingElapsed: 0,
+            lastSaved: nil,
+            notice: nil
+        )
+        render(
+            name: "08-audio-failed",
+            view: AudioPopover()
+                .environmentObject(audioFailedModel)
+                .preferredColorScheme(.dark),
+            size: CGSize(width: 376, height: 548),
+            directory: directory
+        )
+        render(
+            name: "09-idle-audio-failed",
+            view: ContentView().environmentObject(audioFailedModel),
+            size: CGSize(width: 1120, height: 800),
+            directory: directory
+        )
+
         exit(0)
     }
 

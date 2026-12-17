@@ -132,7 +132,7 @@ struct AudioPopover: View {
             case .connected: return ("Live", StudioPalette.mint)
             case .connecting: return ("Connecting", StudioPalette.amber)
             case .waitingForLogic: return ("Waiting", StudioPalette.inkFaint)
-            case .failed: return ("Check access", StudioPalette.coral)
+            case .failed: return ("Not connected", StudioPalette.coral)
             }
         }()
         return HStack(spacing: 6) {

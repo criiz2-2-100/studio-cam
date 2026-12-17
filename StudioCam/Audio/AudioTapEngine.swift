@@ -4,15 +4,25 @@ import CoreAudio
 import CoreMedia
 import Darwin
 import Foundation
+import Synchronization
 
 /// Captures only Logic Pro's audio with a private Core Audio process tap.
 /// No virtual audio device and no changes to Logic Pro's output routing are needed.
 final class AudioTapEngine: @unchecked Sendable {
     static let logicBundleID = "com.apple.logic10"
 
-    private struct SystemOutputSignature: Equatable {
-        let deviceID: AudioObjectID
-        let nominalSampleRate: UInt64
+    /// Counts IO callbacks so the monitor can tell a live tap from a stalled one.
+    private final class TapActivity: @unchecked Sendable {
+        private let counter = Atomic<UInt64>(0)
+
+        @inline(__always)
+        func noteCallback() {
+            counter.store(counter.load(ordering: .relaxed) &+ 1, ordering: .relaxed)
+        }
+
+        var count: UInt64 {
+            counter.load(ordering: .relaxed)
+        }
     }
 
     private let controlQueue = DispatchQueue(label: "com.studiocam.audio.control", qos: .userInitiated)
@@ -36,10 +46,15 @@ final class AudioTapEngine: @unchecked Sendable {
     private var aggregateID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
     private var activeProcessIDs: [AudioObjectID] = []
-    private var activeSystemSignature: SystemOutputSignature?
+    private var activeActivity: TapActivity?
     private var tapSampleRate: Double = 0
     private var lastStatus: AudioEngineStatus = .connecting
     private var nextRetryAt = Date.distantPast
+    private var failureCount = 0
+    private var forceRebuild = false
+    private var emptyProcessChecks = 0
+    private var lastSeenCallbackCount: UInt64 = 0
+    private var lastCallbackProgressAt = Date.distantPast
 
     // Drain-queue state.
     private var displayPeak: Float = 0
@@ -74,12 +89,14 @@ final class AudioTapEngine: @unchecked Sendable {
         }
     }
 
-    /// Retries a failed connection right away. Keeps a healthy connection untouched.
+    /// Rebuilds the tap right away, even if the current one still looks healthy.
     func retryNow() {
         controlQueue.async { [weak self] in
             guard let self, self.isStarted else { return }
             self.nextRetryAt = .distantPast
-            self.refresh(force: true)
+            self.failureCount = 0
+            self.forceRebuild = true
+            self.refresh()
         }
     }
 
@@ -181,12 +198,12 @@ final class AudioTapEngine: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
         timer.schedule(deadline: .now() + .milliseconds(900), repeating: .milliseconds(900), leeway: .milliseconds(150))
         timer.setEventHandler { [weak self] in
-            self?.refresh(force: false)
+            self?.refresh()
         }
         monitorTimer = timer
         timer.resume()
 
-        refresh(force: true)
+        refresh()
     }
 
     private func publish(_ status: AudioEngineStatus, force: Bool = false) {
@@ -207,36 +224,64 @@ final class AudioTapEngine: @unchecked Sendable {
         }
     }
 
-    private func refresh(force: Bool) {
+    private func refresh() {
         guard isStarted else { return }
 
         let processIDs = targetProcessObjectIDs()
-        let signature = Self.systemOutputSignature()
         let now = Date()
 
         if processIDs.isEmpty {
+            emptyProcessChecks += 1
+            if tapID != kAudioObjectUnknown, emptyProcessChecks < 2 {
+                // One empty check can happen while Logic Pro restarts its audio engine.
+                return
+            }
             if tapID != kAudioObjectUnknown {
+                NSLog("[StudioCam] Audio: Logic Pro audio closed")
                 teardownTap()
             }
             activeProcessIDs = []
-            activeSystemSignature = signature
             nextRetryAt = .distantPast
+            failureCount = 0
+            forceRebuild = false
             publish(.waitingForLogic)
             return
         }
-
-        if tapID != kAudioObjectUnknown,
-           processIDs == activeProcessIDs,
-           signature == activeSystemSignature {
-            return
-        }
-
-        if !force && now < nextRetryAt {
-            return
-        }
+        emptyProcessChecks = 0
 
         if tapID != kAudioObjectUnknown {
+            if forceRebuild {
+                forceRebuild = false
+                NSLog("[StudioCam] Audio: rebuilding tap (requested)")
+            } else {
+                // A tap that still delivers audio stays up. Output-device and sample-rate
+                // changes in Logic Pro are handled by Core Audio and must not rebuild it.
+                let callbacks = activeActivity?.count ?? 0
+                if callbacks != lastSeenCallbackCount {
+                    lastSeenCallbackCount = callbacks
+                    lastCallbackProgressAt = now
+                }
+                let stalledFor = now.timeIntervalSince(lastCallbackProgressAt)
+                let currentRate = (try? Self.readTapFormat(tapID))?.sampleRate ?? tapSampleRate
+                let rateChanged = abs(currentRate - tapSampleRate) > 0.5
+                if processIDs == activeProcessIDs, !rateChanged, stalledFor < 3.0 {
+                    return
+                }
+                if rateChanged {
+                    NSLog("[StudioCam] Audio: tap format changed to %.0f Hz", currentRate)
+                } else if processIDs != activeProcessIDs {
+                    NSLog("[StudioCam] Audio: Logic Pro audio target changed")
+                } else {
+                    NSLog("[StudioCam] Audio: tap stopped sending audio")
+                }
+            }
             teardownTap()
+        } else {
+            forceRebuild = false
+        }
+
+        if now < nextRetryAt {
+            return
         }
 
         if case .failed = lastStatus {
@@ -248,14 +293,17 @@ final class AudioTapEngine: @unchecked Sendable {
         do {
             try setupTap(for: processIDs)
             activeProcessIDs = processIDs
-            activeSystemSignature = signature
             nextRetryAt = .distantPast
+            failureCount = 0
+            lastSeenCallbackCount = activeActivity?.count ?? 0
+            lastCallbackProgressAt = Date()
             publish(.connected(sampleRate: tapSampleRate), force: true)
         } catch {
             teardownTap()
             activeProcessIDs = []
-            activeSystemSignature = nil
-            nextRetryAt = Date().addingTimeInterval(2.0)
+            failureCount += 1
+            let backoff = min(15.0, pow(2.0, Double(min(failureCount, 4))))
+            nextRetryAt = Date().addingTimeInterval(backoff)
             let localized = error as? LocalizedError
             let message = localized?.errorDescription ?? "Could not connect to Logic Pro. Check that Logic Pro is open, then try again."
             let detail = localized?.failureReason ?? error.localizedDescription
@@ -277,7 +325,7 @@ final class AudioTapEngine: @unchecked Sendable {
         var newTapID = AudioObjectID(kAudioObjectUnknown)
         let createStatus = AudioHardwareCreateProcessTap(description, &newTapID)
         guard createStatus == noErr, newTapID != kAudioObjectUnknown else {
-            throw AudioTapError.osStatus("create tap", createStatus)
+            throw AudioTapError.access("create tap", createStatus)
         }
         tapID = newTapID
 
@@ -303,14 +351,16 @@ final class AudioTapEngine: @unchecked Sendable {
         var newAggregateID = AudioObjectID(kAudioObjectUnknown)
         let aggregateStatus = AudioHardwareCreateAggregateDevice(composition as CFDictionary, &newAggregateID)
         guard aggregateStatus == noErr, newAggregateID != kAudioObjectUnknown else {
-            throw AudioTapError.osStatus("create aggregate", aggregateStatus)
+            throw AudioTapError.access("create aggregate", aggregateStatus)
         }
         aggregateID = newAggregateID
 
         let ring = AudioRingBuffer()
+        let activity = TapActivity()
         let rate = format.sampleRate
         var newProcID: AudioDeviceIOProcID?
         let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&newProcID, newAggregateID, nil) { @Sendable _, inputData, inputTime, _, _ in
+            activity.noteCallback()
             let timestamp = inputTime.pointee
             let flags = timestamp.mFlags
             let hostTicks: UInt64 = flags.contains(.hostTimeValid) ? timestamp.mHostTime : mach_absolute_time()
@@ -349,15 +399,16 @@ final class AudioTapEngine: @unchecked Sendable {
             }
         }
         guard ioStatus == noErr, let procID = newProcID else {
-            throw AudioTapError.osStatus("create audio callback", ioStatus)
+            throw AudioTapError.start("create audio callback", ioStatus)
         }
         ioProcID = procID
 
         setCurrentRing(ring)
+        activeActivity = activity
 
         let startStatus = AudioDeviceStart(newAggregateID, procID)
         guard startStatus == noErr else {
-            throw AudioTapError.osStatus("start audio capture", startStatus)
+            throw AudioTapError.start("start audio capture", startStatus)
         }
     }
 
@@ -379,7 +430,10 @@ final class AudioTapEngine: @unchecked Sendable {
         }
 
         setCurrentRing(nil)
+        activeActivity = nil
         tapSampleRate = 0
+        lastSeenCallbackCount = 0
+        lastCallbackProgressAt = Date.distantPast
     }
 
     // MARK: - Core Audio queries
@@ -394,7 +448,7 @@ final class AudioTapEngine: @unchecked Sendable {
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         let status = AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &asbd)
         guard status == noErr else {
-            throw AudioTapError.osStatus("read audio format", status)
+            throw AudioTapError.access("read audio format", status)
         }
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
@@ -436,34 +490,6 @@ final class AudioTapEngine: @unchecked Sendable {
         return result.sorted()
     }
 
-    private static func systemOutputSignature() -> SystemOutputSignature {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-
-        var deviceAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var deviceID = AudioObjectID(kAudioObjectUnknown)
-        var deviceSize = UInt32(MemoryLayout<AudioObjectID>.size)
-        let deviceStatus = AudioObjectGetPropertyData(system, &deviceAddress, 0, nil, &deviceSize, &deviceID)
-        guard deviceStatus == noErr, deviceID != kAudioObjectUnknown else {
-            return SystemOutputSignature(deviceID: 0, nominalSampleRate: 0)
-        }
-
-        var rateAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyNominalSampleRate,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var rate: Float64 = 0
-        var rateSize = UInt32(MemoryLayout<Float64>.size)
-        let rateStatus = AudioObjectGetPropertyData(deviceID, &rateAddress, 0, nil, &rateSize, &rate)
-        let quantized = rateStatus == noErr ? UInt64((rate * 1000).rounded()) : 0
-
-        return SystemOutputSignature(deviceID: deviceID, nominalSampleRate: quantized)
-    }
-
     private static func getString(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String {
         var address = AudioObjectPropertyAddress(
             mSelector: selector,
@@ -484,13 +510,18 @@ private struct TapFormat {
 }
 
 enum AudioTapError: LocalizedError {
-    case osStatus(String, OSStatus)
+    /// The tap could not be created or read. This is usually a missing permission.
+    case access(String, OSStatus)
+    /// The tap exists, but Core Audio could not start its audio stream.
+    case start(String, OSStatus)
     case unsupportedFormat(String)
 
     var errorDescription: String? {
         switch self {
-        case .osStatus:
+        case .access:
             return "Could not access Logic Pro sound. Allow Studio Cam in System Settings, Privacy & Security, Screen & System Audio Recording, then click Try again."
+        case .start:
+            return "Studio Cam could not start Logic Pro sound. This can happen when the Mac is busy or low on memory. Click Try again. If it still fails, quit Studio Cam and open it again."
         case .unsupportedFormat(let message):
             return message
         }
@@ -498,7 +529,7 @@ enum AudioTapError: LocalizedError {
 
     var failureReason: String? {
         switch self {
-        case .osStatus(let step, let status):
+        case .access(let step, let status), .start(let step, let status):
             return "\(step) failed with status \(status)."
         case .unsupportedFormat(let message):
             return message

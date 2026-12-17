@@ -3,7 +3,6 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var model: StudioModel
     @State private var showCameraPopover = false
-    @State private var showAudioPopover = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -12,7 +11,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 HeaderView(
                     showCameraPopover: $showCameraPopover,
-                    showAudioPopover: $showAudioPopover
+                    showAudioPopover: $model.showAudioPopover
                 )
 
                 PreviewStage()
@@ -451,14 +450,14 @@ private struct RecordControlCluster: View {
         switch model.recordingPhase {
         case .idle:
             if model.cameraState != .running { return "Camera is not ready" }
-            if !model.audioStatus.isConnected { return "Video only — Logic Pro isn't connected" }
+            if !model.audioStatus.isConnected { return "Logic Pro sound is not connected" }
             return ""
         case .starting:
             return "Getting the recorder ready"
         case .recording:
             return model.audioStatus.isConnected
                 ? "Logic Pro sound is recording live"
-                : "Video only — no Logic audio"
+                : "Logic Pro sound is not connected"
         case .stopping:
             return "Finishing your video…"
         }
@@ -630,7 +629,7 @@ private struct RecordingAudioBadge: View {
             HStack(spacing: 7) {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 10.5, weight: .semibold))
-                Text("Video only — no Logic audio")
+                Text("Logic Pro sound is not connected")
                     .font(.studioUI(11.5, weight: .medium))
             }
             .foregroundStyle(StudioPalette.amber)

@@ -12,20 +12,24 @@ No virtual audio cables are needed. The sound comes directly from Logic Pro.
 
 Recordings are saved in `~/Movies/Studio Cam/`.
 The file name is `Studio Cam yyyy-MM-dd at HH.mm.ss.mp4`.
-Recordings with Logic Pro sound have H.264 video at 1080p and AAC stereo audio at 48 kHz.
-If Logic Pro is not connected when you press Record, the file has video only.
+Recordings have H.264 video at 1080p and AAC stereo audio at 48 kHz.
+If Logic Pro sound is not connected, Record does not start a take.
+Studio Cam shows a message and opens the sound panel.
 
 ## Use Logic Pro
 
 - Start Logic Pro and play your project. Studio Cam captures sound only from Logic Pro.
 - The pill at the top right shows the Logic Pro sound state: waiting, connecting, or connected.
 - The small amber bars show the Logic Pro sound level.
-- You can record without Logic Pro. The video still saves, but the file has no audio track.
-- If Studio Cam cannot start the Logic Pro sound tap, the audio popover shows **Open Audio Settings**.
+- Recording needs Logic Pro sound. If it is not connected, press Record to open the sound panel.
+- If Studio Cam asks for access, click **Open Audio Settings**.
   Allow Studio Cam under Privacy & Security, Screen & System Audio Recording, then click **Try again**.
-- If the sound is missing, click the audio pill and use **Open Audio Settings**.
+- If Studio Cam says it could not start Logic Pro sound, the Mac may be busy or low on memory.
+  Click **Try again**. If it still fails, quit Studio Cam and open it again.
+- If the sound is missing, click **Reconnect** in the sound panel.
+- If the sound stays silent, click **Open Audio Settings**.
   Turn on Studio Cam under Privacy & Security, Screen & System Audio Recording.
-  Then click **Reconnect** in the app.
+- If a saved take has an audio track but no sound arrived, Studio Cam shows a hint to check System Audio Recording.
 
 ## Other controls
 
@@ -64,12 +68,15 @@ If you copy it to another Mac, right-click it and choose Open.
   `STUDIOCAM_AUTOTEST_WAIT` sets the wait time in seconds (default 25),
   and `STUDIOCAM_AUTOTEST_RECORD` sets the take length in seconds (default 4).
   It creates a real recording in `~/Movies/Studio Cam/`.
+  Set `STUDIOCAM_AUTOTEST_ALLOW_SILENT=1` to let the test record a video-only take.
 
 ## How it works
 
 - `StudioCam/Camera` uses AVFoundation to show the camera and get 1080p frames with host-clock timestamps.
 - `StudioCam/Audio` uses a Core Audio process tap on Logic Pro (`com.apple.logic10`).
   It does not capture other apps or the microphone. A lock-free ring buffer carries stereo float audio.
+  The monitor keeps a tap that still delivers audio. It rebuilds the tap when callbacks stop,
+  when the tap format or Logic Pro's audio process changes, or when you click **Reconnect**.
 - `StudioCam/Recording` writes H.264 video and AAC audio into one MP4 with `AVAssetWriter`.
   Both streams use host-clock time. The writer starts its session at the first camera frame,
   waits for that frame before it starts the audio track, fills short audio gaps with silence,

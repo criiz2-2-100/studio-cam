@@ -50,6 +50,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var recordingElapsed: TimeInterval = 0
     @Published private(set) var lastSaved: SavedTake?
     @Published var notice: Notice?
+    @Published var showAudioPopover = false
 
     let camera: CameraController
     let audioEngine: AudioTapEngine
@@ -64,6 +65,7 @@ final class StudioModel: ObservableObject {
     // Optional scripted smoke test, used only when STUDIOCAM_AUTOTEST_OUT is set.
     private var autoTestOutputURL: URL?
     private var autoTestPeakLevel: Float = 0
+    private var takePeakLevel: Float = 0
     private var autoTestTask: Task<Void, Never>?
     private var autoTestFinishing = false
 
@@ -118,6 +120,9 @@ final class StudioModel: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.audioStatus.isConnected else { return }
                     self.audioLevel = level
+                    if self.recordingPhase == .recording {
+                        self.takePeakLevel = max(self.takePeakLevel, level)
+                    }
                     if self.autoTestOutputURL != nil {
                         self.autoTestPeakLevel = max(self.autoTestPeakLevel, level)
                     }
@@ -276,7 +281,7 @@ final class StudioModel: ObservableObject {
     func toggleRecording() {
         switch recordingPhase {
         case .idle:
-            startRecording()
+            startRecordingFromUser()
         case .recording:
             stopRecording()
         case .starting, .stopping:
@@ -284,10 +289,33 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func startRecording() {
+    private static let audioNotConnectedMessage = "Logic Pro sound is not connected, so the recording did not start. Check the Audio panel, then try again."
+
+    private func startRecordingFromUser() {
         guard recordingPhase == .idle, cameraState == .running else { return }
+        guard willRecordAudio else {
+            showAudioNotConnectedNotice()
+            return
+        }
+        startRecording()
+    }
+
+    private func showAudioNotConnectedNotice() {
+        notice = Notice(message: Self.audioNotConnectedMessage)
+        showAudioPopover = true
+        audioEngine.retryNow()
+    }
+
+    /// Starts a take. A take without Logic Pro sound only starts when a caller asks for it.
+    private func startRecording(allowVideoOnly: Bool = false) {
+        guard recordingPhase == .idle, cameraState == .running else { return }
+        guard willRecordAudio || allowVideoOnly else {
+            showAudioNotConnectedNotice()
+            return
+        }
         notice = nil
         lastSaved = nil
+        takePeakLevel = 0
         recordingPhase = .starting
         recordingElapsed = 0
 
@@ -326,7 +354,11 @@ final class StudioModel: ObservableObject {
         switch result {
         case .success(let summary):
             lastSaved = SavedTake(url: summary.url, duration: summary.duration, hasAudio: summary.hasAudio)
-            notice = nil
+            if summary.hasAudio, takePeakLevel < 0.0005 {
+                notice = Notice(message: "No Logic Pro sound arrived during this take. If Logic Pro was playing, open the Audio panel and check System Audio Recording.")
+            } else {
+                notice = nil
+            }
         case .failure(let error):
             recordingElapsed = 0
             notice = Notice(message: error.localizedDescription)
@@ -441,13 +473,14 @@ final class StudioModel: ObservableObject {
         autoTestFinishing = false
         let recordSeconds = max(1.0, Double(env["STUDIOCAM_AUTOTEST_RECORD"] ?? "") ?? 4.0)
         let waitSeconds = max(5.0, Double(env["STUDIOCAM_AUTOTEST_WAIT"] ?? "") ?? 25.0)
+        let allowVideoOnly = env["STUDIOCAM_AUTOTEST_ALLOW_SILENT"] == "1"
 
         autoTestTask?.cancel()
         autoTestTask = Task { [weak self] in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(waitSeconds)
             while Date() < deadline, !Task.isCancelled {
-                if self.cameraState == .running, self.audioStatus.isConnected { break }
+                if self.cameraState == .running, (self.audioStatus.isConnected || allowVideoOnly) { break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
 
@@ -459,7 +492,11 @@ final class StudioModel: ObservableObject {
                 return
             }
 
-            self.startRecording()
+            if allowVideoOnly {
+                self.startRecording(allowVideoOnly: true)
+            } else {
+                self.toggleRecording()
+            }
             guard self.recordingPhase == .recording else {
                 self.finishAutoTest(summary: nil, error: self.notice?.message ?? "Recording did not start.")
                 return

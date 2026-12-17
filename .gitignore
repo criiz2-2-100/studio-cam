@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Build output
+.build/
+build/
+dist/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Local editor and tool state
+.freebuff/
